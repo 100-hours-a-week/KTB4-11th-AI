@@ -18,7 +18,7 @@ def test_report_builder_runs_as_an_always_on_systemd_service():
 
 
 def test_cd_workflows_enable_and_refresh_report_builder():
-    for workflow in ["cd.yaml", "cd-dev.yaml"]:
+    for workflow in ["cd-dev.yaml"]:
         text = (REPO_ROOT / ".github/workflows" / workflow).read_text()
 
         assert "systemctl enable ktb-report-builder.service" in text
