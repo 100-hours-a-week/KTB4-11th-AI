@@ -1,0 +1,95 @@
+name: AI CD Main
+
+on:
+  workflow_run:
+    workflows: ["CI Main"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ai-ec2-compose-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    environment: development
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Configure EC2 SSH
+        env:
+          EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+          EC2_SSH_KNOWN_HOSTS: ${{ secrets.EC2_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          : "${EC2_SSH_PRIVATE_KEY:?Set the EC2_SSH_PRIVATE_KEY secret in development}"
+          : "${EC2_SSH_KNOWN_HOSTS:?Set the EC2_SSH_KNOWN_HOSTS secret in development}"
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$EC2_SSH_PRIVATE_KEY" > "$HOME/.ssh/id_ed25519"
+          chmod 600 "$HOME/.ssh/id_ed25519"
+          printf '%s\n' "$EC2_SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+
+      - name: Deploy Docker Hub latest to EC2
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_DEPLOY_DIR: ${{ vars.EC2_DEPLOY_DIR }}
+          DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE }}
+        run: |
+          set -euo pipefail
+          : "${EC2_HOST:?Set the EC2_HOST secret in development}"
+          : "${EC2_USER:?Set the EC2_USER secret in development}"
+          : "${EC2_DEPLOY_DIR:?Set the EC2_DEPLOY_DIR variable}"
+          : "${DOCKERHUB_IMAGE:?Set the DOCKERHUB_IMAGE variable}"
+
+          remote_dir="$(printf '%q' "$EC2_DEPLOY_DIR")"
+          remote_image="$(printf '%q' "docker.io/${DOCKERHUB_IMAGE}:latest")"
+          ssh -i "$HOME/.ssh/id_ed25519" \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=20 \
+            "$EC2_USER@$EC2_HOST" \
+            "bash -s -- $remote_dir $remote_image" <<'REMOTE'
+          set -Eeuo pipefail
+          APP_DIR="$1"
+          IMAGE_REF="$2"
+          ENV_FILE="$APP_DIR/.env"
+          COMPOSE_FILE="$APP_DIR/docker-compose.yaml"
+
+          [[ -d "$APP_DIR" ]] || { echo "Missing deployment directory: $APP_DIR" >&2; exit 1; }
+          [[ -f "$ENV_FILE" ]] || { echo "Missing $ENV_FILE" >&2; exit 1; }
+          [[ -f "$COMPOSE_FILE" ]] || { echo "Missing $COMPOSE_FILE" >&2; exit 1; }
+
+          exec 9>"$APP_DIR/.compose-deploy.lock"
+          flock -w 900 9
+
+          set_env_value() {
+            local key="$1" value="$2" temp_file
+            temp_file="$(mktemp "$ENV_FILE.XXXXXX")"
+            awk -v key="$key" -v value="$value" '
+              BEGIN { replaced = 0 }
+              index($0, key "=") == 1 {
+                if (!replaced) print key "=" value
+                replaced = 1
+                next
+              }
+              { print }
+              END { if (!replaced) print key "=" value }
+            ' "$ENV_FILE" > "$temp_file"
+            chmod 600 "$temp_file"
+            mv "$temp_file" "$ENV_FILE"
+          }
+
+          set_env_value AI_IMAGE "$IMAGE_REF"
+          COMPOSE=(docker compose --project-directory "$APP_DIR" --env-file "$ENV_FILE" -f "$COMPOSE_FILE")
+          AI_SERVICES=(news-http market-http market-syncer market-collector market-streamer portfolio-builder portfolio-rebalancer report-builder postgres-migrate questdb-migrate)
+          "${COMPOSE[@]}" pull "${AI_SERVICES[@]}"
+          "${COMPOSE[@]}" up -d --no-deps --wait news-http market-http
+          "${COMPOSE[@]}" ps news-http market-http
+          REMOTE
