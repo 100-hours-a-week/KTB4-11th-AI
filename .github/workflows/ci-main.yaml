@@ -93,10 +93,25 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Configure AWS credentials
+      - name: Validate AWS and ECR settings
+        env:
+          AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+          IMAGE_REPOSITORY: ${{ vars.PUBLIC_ECR_AI_REPOSITORY_URI }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$AWS_ROLE_ARN" ]]; then
+            echo "::error::Add the AWS_ROLE_ARN repository secret for GitHub Actions OIDC." >&2
+            exit 1
+          fi
+          if [[ "$IMAGE_REPOSITORY" != public.ecr.aws/* || "$IMAGE_REPOSITORY" == */ ]]; then
+            echo "::error::Set PUBLIC_ECR_AI_REPOSITORY_URI to public.ecr.aws/<registry-alias>/<repository>." >&2
+            exit 1
+          fi
+
+      - name: Configure AWS credentials with GitHub OIDC
         uses: aws-actions/configure-aws-credentials@v6
         with:
-          role-to-assume: ${{ vars.AWS_ECR_PUSH_ROLE_ARN }}
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: us-east-1
 
       - name: Login to Amazon ECR Public
@@ -115,7 +130,9 @@ jobs:
           file: docker/app.Dockerfile
           platforms: linux/amd64
           push: true
-          tags: ${{ vars.PUBLIC_ECR_AI_REPOSITORY_URI }}:${{ github.sha }}
+          tags: |
+            ${{ vars.PUBLIC_ECR_AI_REPOSITORY_URI }}:${{ github.sha }}
+            ${{ vars.PUBLIC_ECR_AI_REPOSITORY_URI }}:latest
           cache-from: type=gha,scope=app
           cache-to: type=gha,mode=max,scope=app
 
