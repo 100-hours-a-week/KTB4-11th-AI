@@ -9,7 +9,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: ci-main
@@ -93,45 +92,40 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v6
-        with:
-          role-to-assume: ${{ vars.AWS_ECR_PUSH_ROLE_ARN }}
-          aws-region: us-east-1
+      - name: Validate Docker Hub settings
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$DOCKERHUB_USERNAME" || -z "$DOCKERHUB_IMAGE" || -z "$DOCKERHUB_TOKEN" ]]; then
+            echo "::error::Set DOCKERHUB_USERNAME and DOCKERHUB_IMAGE variables plus the DOCKERHUB_TOKEN secret." >&2
+            exit 1
+          fi
+          if [[ ! "$DOCKERHUB_IMAGE" =~ ^[^/]+/[^/]+$ || "$DOCKERHUB_IMAGE" == docker.io/* ]]; then
+            echo "::error::Set DOCKERHUB_IMAGE as namespace/repository without docker.io or a tag." >&2
+            exit 1
+          fi
 
-      - name: Login to Amazon ECR Public
-        uses: aws-actions/amazon-ecr-login@v2
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4
         with:
-          registry-type: public
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Build and push application image
-        id: image
+      - name: Build and push AI image
         uses: docker/build-push-action@v7
         with:
           context: .
           file: docker/app.Dockerfile
           platforms: linux/amd64
           push: true
-          tags: ${{ vars.PUBLIC_ECR_AI_REPOSITORY_URI }}:${{ github.sha }}
+          tags: |
+            docker.io/${{ vars.DOCKERHUB_IMAGE }}:${{ github.sha }}
+            docker.io/${{ vars.DOCKERHUB_IMAGE }}:latest
           cache-from: type=gha,scope=app
           cache-to: type=gha,mode=max,scope=app
-
-      - name: Record ECS release image
-        env:
-          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
-          IMAGE_REPOSITORY: ${{ vars.PUBLIC_ECR_AI_REPOSITORY_URI }}
-        run: |
-          set -Eeuo pipefail
-          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
-          jq -n --arg sha "$GITHUB_SHA" --arg digest "$IMAGE_DIGEST" --arg repository "$IMAGE_REPOSITORY" \
-            '{sha: $sha, digest: $digest, repository: $repository}' > ecs-release.json
-
-      - name: Upload ECS release image
-        uses: actions/upload-artifact@v4
-        with:
-          name: ecs-release
-          path: ecs-release.json
-          retention-days: 90
